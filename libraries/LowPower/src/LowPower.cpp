@@ -342,7 +342,7 @@ static bool mapPinStatus(PinStatus mode, bool *edge, bool *high) {
 //   - takes the CYW43 driver's lock first (a contended lock cannot be waited for once the scheduler is suspended),
 //   - parks the other core (core's __freertos_idle_other_core(): it spins with interrupts off, this core has the scheduler suspended and preemption off, interrupts off),
 //   - switches interrupts back on on this core (the wake interrupt has to run) and stops SysTick if it is this core's,
-//   - sleeps as without FreeRTOS, then starts SysTick again and tells the kernel how long it slept (xTaskCatchUpTicks()), so vTaskDelay() and timeouts include the sleep.
+//   - sleeps as without FreeRTOS, then starts SysTick again and tells the kernel how long it slept (xTaskIncrementTick() calls, see rtosUnpark()), so vTaskDelay() and timeouts include the sleep.
 static uint64_t rtosT0 = 0;                 // system timer at entry
 static bool rtosTickStopped = false;
 static int64_t rtosSleptMs = -1;            // set by the dormant calls: the time slept when the system timer is not valid afterwards (-1: use the system timer, -2: unknown)
@@ -742,14 +742,21 @@ int LowPowerClass::dormantFor(uint32_t ms) {
 #else
     const dormant_clock_source_t src = DORMANT_CLOCK_SOURCE_LPOSC;
 #endif
+#if defined(__FREERTOS) && PICO_RP2040
+    // The SDK's RP2040 timer code (the RTC) converts times with newlib's mktime() / gmtime(), which take a lock; under FreeRTOS that lock is a mutex, and a mutex cannot be
+    // taken while the scheduler is suspended (crash).  dormantFor() on the RP2040 needs an external clock anyway.
+    _lastSleepMs = 0;
+    _wakeReason = WAKE_NONE;
+    return PICO_ERROR_NOT_PERMITTED;
+#endif
     _lastSleepMs = 0;
     _wakeReason = WAKE_NONE;
     enter();
     parkPins(parkMask(-1));
-#ifdef __FREERTOS
-    rtosSleptMs = ms;                                       // the system timer stops in dormant: the kernel is told the requested time
-#endif
     int rc = low_power_dormant_for_ms(ms, src, nullptr);
+#ifdef __FREERTOS
+    rtosSleptMs = rc ? -2 : (int64_t)ms;                    // the system timer stops in dormant: the kernel is told the requested time (nothing if the call did not sleep)
+#endif
     leave();
     _lastSleepMs = rc ? 0 : ms;
     _wakeReason = rc ? WAKE_NONE : WAKE_TIMER;

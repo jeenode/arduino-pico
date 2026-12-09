@@ -218,6 +218,7 @@ Caveats
   core, do not run while it sleeps), stops SysTick, and afterwards tells the kernel how long it slept, so ``vTaskDelay()`` and timeouts include the sleep (a ``vTaskDelay(5000)`` that spanned a 2 s ``sleepFor`` ended 5.00 s after it began).
   The time slept is the system timer's for the light sleeps and the requested time for ``dormantFor``; ``dormantUntilPin`` does not know how long it slept (the system timer stops in dormant) and tells the
   kernel nothing.  ``millis()`` / ``micros()`` do not include dormant time, the FreeRTOS tick does for ``dormantFor``.  Without FreeRTOS tasks all of this is unchanged.
+  On the RP2040 ``dormantFor`` returns ``PICO_ERROR_NOT_PERMITTED`` under FreeRTOS: the SDK's RTC code converts times with newlib's ``mktime()``, whose lock is a mutex that cannot be taken while the scheduler is suspended (it needs an external clock there anyway).
   The kernel does not sleep by itself (no tickless idle): when every task is blocked the idle task still runs with the clocks up.
 * **Both cores.**  With ``setup1()`` / ``loop1()`` the library idles the other core around the call and resumes it
   after the wake; the lowest currents need single-core sketches.
