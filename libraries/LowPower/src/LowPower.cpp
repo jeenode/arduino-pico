@@ -9,6 +9,11 @@
 
 #include "LowPower.h"
 #include <pico/low_power.h>
+#ifdef __FREERTOS
+#include <FreeRTOS.h>
+#include <task.h>
+#include <_freertos.h>
+#endif
 #include <hardware/gpio.h>
 #include <pico/error.h>
 #include <hardware/clocks.h>
@@ -331,12 +336,80 @@ static bool mapPinStatus(PinStatus mode, bool *edge, bool *high) {
     }
 }
 
+#ifdef __FREERTOS
+// ---- FreeRTOS SMP (the Tools->Operating System->FreeRTOS SMP build).  FreeRTOS owns SysTick (the tick, on core configTICK_CORE only), the second core (its own scheduler
+// and the idle task) and the WiFi driver's worker (a task).  A sleep call therefore
+//   - takes the CYW43 driver's lock first (a contended lock cannot be waited for once the scheduler is suspended),
+//   - parks the other core (core's __freertos_idle_other_core(): it spins with interrupts off, this core has the scheduler suspended and preemption off, interrupts off),
+//   - switches interrupts back on on this core (the wake interrupt has to run) and stops SysTick if it is this core's,
+//   - sleeps as without FreeRTOS, then starts SysTick again and tells the kernel how long it slept (xTaskCatchUpTicks()), so vTaskDelay() and timeouts include the sleep.
+static uint64_t rtosT0 = 0;                 // system timer at entry
+static bool rtosTickStopped = false;
+static int64_t rtosSleptMs = -1;            // set by the dormant calls: the time slept when the system timer is not valid afterwards (-1: use the system timer, -2: unknown)
+#define LP_SYST_CSR (*(volatile uint32_t *)0xe000e010)
+#define LP_SYST_RVR (*(volatile uint32_t *)0xe000e014)
+#define LP_SYST_CVR (*(volatile uint32_t *)0xe000e018)
+
+static void rtosPark() {
+    if (__freertos_idle_other_core) {
+        __freertos_idle_other_core();
+    }
+    rtosT0 = time_us_64();
+    rtosTickStopped = false;
+    if (get_core_num() == configTICK_CORE) {
+        LP_SYST_CSR = 0;
+        rtosTickStopped = true;
+    }
+    portENABLE_INTERRUPTS();
+}
+
+static void rtosUnpark() {
+    uint64_t us;
+    if (rtosSleptMs >= 0) {
+        us = (uint64_t)rtosSleptMs * 1000;
+    } else if (rtosSleptMs == -2) {
+        us = 0;
+    } else {
+        us = time_us_64() - rtosT0;
+    }
+    rtosSleptMs = -1;
+    portDISABLE_INTERRUPTS();
+    // the idle task sleeps with WFI: every clock must run in sleep mode again (the SDK's dormant calls leave the sleep-enable bits as they were set up for the dormant state)
+    clock_dest_bitset_t allClocks = clock_dest_bitset_all();
+    clock_gate_sleep_en(&allClocks);
+    if (rtosTickStopped) {
+        LP_SYST_CSR = 0;
+        LP_SYST_RVR = (clock_get_hz(clk_sys) / configTICK_RATE_HZ) - 1UL;
+        LP_SYST_CVR = 0;
+        LP_SYST_CSR = 7;                    // processor clock, interrupt, enable (as the port sets it up)
+    }
+    // Tell the kernel how long it slept.  The scheduler is still suspended here, so each xTaskIncrementTick() only adds to the pended ticks, which xTaskResumeAll() then
+    // runs (delayed tasks wake at the right time).  xTaskCatchUpTicks() would do the same but asserts uxSchedulerSuspended == 0, a global in the SMP kernel that the other core's
+    // vTaskDelay() raises for a moment.
+    uint32_t ticks = (uint32_t)(us * configTICK_RATE_HZ / 1000000ULL);
+    if (ticks) {
+        UBaseType_t mask = taskENTER_CRITICAL_FROM_ISR();
+        while (ticks--) {
+            xTaskIncrementTick();
+        }
+        taskEXIT_CRITICAL_FROM_ISR(mask);
+    }
+    if (__freertos_resume_other_core) {
+        __freertos_resume_other_core();     // interrupts on, scheduler resumed (pended ticks run), preemption on
+    }
+}
+#endif
+
 static void lpDeepSleepOff();
 
 void LowPowerClass::enter() {
+#ifdef __FREERTOS
+    rtosPark();
+#else
     if (setup1 || loop1) {
         rp2040.idleOtherCore();
     }
+#endif
 }
 
 void LowPowerClass::leave() {
@@ -352,9 +425,13 @@ void LowPowerClass::leave() {
     lpDeepSleepOff();
     // Pins go back after the clocks, before the sketch (and core 1) runs again
     unparkPins();
+#ifdef __FREERTOS
+    rtosUnpark();
+#else
     if (setup1 || loop1) {
         rp2040.resumeOtherCore();
     }
+#endif
 }
 
 void LowPowerClass::keepPins(uint64_t mask) {
@@ -530,9 +607,6 @@ int LowPowerClass::sleepUntilPinImpl(pin_size_t pin, PinStatus mode, uint32_t ti
     bool edge, high;
     _lastSleepMs = 0;
     _wakeReason = WAKE_NONE;
-#ifdef __FREERTOS
-    return PICO_ERROR_NOT_PERMITTED; // FreeRTOS owns the tick, the second core and the WiFi driver's tasks: not supported, see docs/lowpower.rst
-#endif
     if (pin >= NUM_BANK0_GPIOS || !mapPinStatus(mode, &edge, &high)) {
         return PICO_ERROR_INVALID_ARG;
     }
@@ -547,16 +621,16 @@ int LowPowerClass::sleepUntilPinImpl(pin_size_t pin, PinStatus mode, uint32_t ti
     clock_dest_bitset_t keep = clock_dest_bitset_none();
     lpKeepClocks(&keep);
 
-    enter();
 #if defined(PICO_CYW43_SUPPORTED)
     // As in sleepFor(): a CYW43 interrupt (WiFi or, much more often, Bluetooth traffic) shares IO_IRQ_BANK0 with the wake pin and would run the driver's worker
     // while the clocks are lowered, whose PIO SPI transfer then fails or hangs (Bluetooth: advertising and the stack are lost).  Holding the async context's lock
-    // keeps the worker off until the clocks are back.
+    // keeps the worker off until the clocks are back.  Taken before enter(), see sleepFor().
     async_context_t *cyw43Ctx = cyw43Powered() ? cyw43_arch_async_context() : nullptr;
     if (cyw43Ctx) {
         async_context_acquire_lock_blocking(cyw43Ctx);
     }
 #endif
+    enter();
     lpPinFired = false;
     lpTimerFired = false;
     lpPin = pin;
@@ -610,22 +684,20 @@ int LowPowerClass::sleepUntilPinImpl(pin_size_t pin, PinStatus mode, uint32_t ti
 int LowPowerClass::sleepFor(uint32_t ms) {
     _lastSleepMs = 0;
     _wakeReason = WAKE_NONE;
-#ifdef __FREERTOS
-    return PICO_ERROR_NOT_PERMITTED; // FreeRTOS owns the tick, the second core and the WiFi driver's tasks: not supported, see docs/lowpower.rst
-#endif
     if (!ms) {
         return 0;
     }
-    enter();
 #if defined(PICO_CYW43_SUPPORTED)
     // The SDK enables the other interrupts again before it returns, i.e. while the clocks are still lowered.  A pending CYW43 interrupt then
     // runs the WiFi driver's worker, whose PIO SPI transfer never completes at that clock: hang.  Holding the async context's lock keeps the
-    // worker off until the clocks are back.
+    // worker off until the clocks are back.  Taken before enter(): with FreeRTOS the scheduler is suspended after it, and the other core is parked
+    // (it could hold the lock).
     async_context_t *cyw43Ctx = cyw43Powered() ? cyw43_arch_async_context() : nullptr;
     if (cyw43Ctx) {
         async_context_acquire_lock_blocking(cyw43Ctx);
     }
 #endif
+    enter();
     lightSleepClocksDown();
     clock_dest_bitset_t userKeep = clock_dest_bitset_none();
     lpRunClocks(&userKeep);
@@ -646,15 +718,15 @@ int LowPowerClass::dormantUntilPin(pin_size_t pin, PinStatus mode) {
     bool edge, high;
     _lastSleepMs = 0;
     _wakeReason = WAKE_NONE;
-#ifdef __FREERTOS
-    return PICO_ERROR_NOT_PERMITTED; // FreeRTOS owns the tick, the second core and the WiFi driver's tasks: not supported, see docs/lowpower.rst
-#endif
     if (pin >= NUM_BANK0_GPIOS || !mapPinStatus(mode, &edge, &high)) {
         return PICO_ERROR_INVALID_ARG;
     }
     enter();
     parkPins(parkMask(pin));
     // GPIO wake needs no running timer clock, so the plain crystal oscillator source is used on both chips
+#ifdef __FREERTOS
+    rtosSleptMs = -2;                                       // unknown: the system timer stops in dormant, no ticks are made up
+#endif
     int rc = low_power_dormant_until_gpio_pin_state(pin, edge, high, DORMANT_CLOCK_SOURCE_XOSC, nullptr);
     leave();
     _lastSleepMs = rc ? 0 : SLEEP_UNKNOWN;
@@ -672,11 +744,11 @@ int LowPowerClass::dormantFor(uint32_t ms) {
 #endif
     _lastSleepMs = 0;
     _wakeReason = WAKE_NONE;
-#ifdef __FREERTOS
-    return PICO_ERROR_NOT_PERMITTED; // FreeRTOS owns the tick, the second core and the WiFi driver's tasks: not supported, see docs/lowpower.rst
-#endif
     enter();
     parkPins(parkMask(-1));
+#ifdef __FREERTOS
+    rtosSleptMs = ms;                                       // the system timer stops in dormant: the kernel is told the requested time
+#endif
     int rc = low_power_dormant_for_ms(ms, src, nullptr);
     leave();
     _lastSleepMs = rc ? 0 : ms;
