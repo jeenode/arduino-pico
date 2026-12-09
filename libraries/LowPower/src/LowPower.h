@@ -16,7 +16,7 @@
 /**
     @brief Low-power modes.  All functions return 0 on success or a (negative)
     Pico SDK error code (PICO_ERROR_*, see pico/error.h) on failure.  With the FreeRTOS SMP
-    operating system option every sleep and dormant call returns PICO_ERROR_NOT_PERMITTED.
+    operating system option the sleep and dormant calls work (the kernel's tick is stepped by the time slept, see docs/lowpower.rst).
 */
 class LowPowerClass {
 public:

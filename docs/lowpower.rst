@@ -213,12 +213,12 @@ Caveats
   ``sleepUntilPin`` and ``dormantUntilPin``, and reads and notifications worked right after each wake (the link layer runs
   in the CYW43, so even a sleep longer than the 9.6 s supervision timeout the laptop chose did not drop it).  Like WiFi it needs the driver's
   lock held around the sleep, which the library does for every call.
-* **FreeRTOS: not supported.**  In a build with ``Tools->Operating System->FreeRTOS SMP`` every sleep and dormant call returns
-  ``PICO_ERROR_NOT_PERMITTED`` and does nothing.  FreeRTOS owns the tick (SysTick), the second core and the WiFi driver's
-  tasks, which the calls change underneath it.  Tested on a Pico 2 W: with plain tasks light sleep worked, but the FreeRTOS
-  tick does not run asleep (tick counts, ``vTaskDelay()`` and timeouts do not include the sleep); with ``setup1()`` /
-  ``loop1()`` defined or a connected WiFi chip light sleep hung; after a dormant wake the tick never ran again.  Use
-  ``vTaskDelay()`` or the SDK's own sleep with FreeRTOS.
+* **FreeRTOS SMP** (``Tools->Operating System->FreeRTOS SMP``).  ``sleepFor``, both forms of ``sleepUntilPin``, ``dormantUntilPin`` and ``dormantFor`` work from ``loop()`` (core 0), with or
+  without ``setup1()`` / ``loop1()``, a connected WiFi station or Bluetooth (a call from core 1 is not tested).  A call suspends the scheduler and parks the other core for its duration (the other core's tasks, and tasks on this
+  core, do not run while it sleeps), stops SysTick, and afterwards tells the kernel how long it slept, so ``vTaskDelay()`` and timeouts include the sleep (a ``vTaskDelay(5000)`` that spanned a 2 s ``sleepFor`` ended 5.00 s after it began).
+  The time slept is the system timer's for the light sleeps and the requested time for ``dormantFor``; ``dormantUntilPin`` does not know how long it slept (the system timer stops in dormant) and tells the
+  kernel nothing.  ``millis()`` / ``micros()`` do not include dormant time, the FreeRTOS tick does for ``dormantFor``.  Without FreeRTOS tasks all of this is unchanged.
+  The kernel does not sleep by itself (no tickless idle): when every task is blocked the idle task still runs with the clocks up.
 * **Both cores.**  With ``setup1()`` / ``loop1()`` the library idles the other core around the call and resumes it
   after the wake; the lowest currents need single-core sketches.
 * **Flashing a dormant chip.**  A dormant chip cannot be reached over SWD and an upload fails.  Reset it through the
